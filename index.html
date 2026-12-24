@@ -28,6 +28,8 @@
   .updated b{color:var(--ink); font-weight:600;}
   .live-dot{display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--ok); margin-right:6px; animation:pulse 2s infinite;}
   .live-dot.stale{background:var(--warn); animation:none;}
+  .refresh-button{background:#202020;color:#fff;border:1px solid #454545;border-radius:6px;padding:6px 10px;margin-top:7px;font:inherit;cursor:pointer;}
+  .refresh-button:disabled{opacity:.5;cursor:wait;}
   @keyframes pulse{0%,100%{opacity:1;} 50%{opacity:.35;}}
   @media (prefers-reduced-motion:reduce){ .live-dot{animation:none;} }
 
@@ -82,7 +84,7 @@
     <div class="eyebrow">TREBEL × Coca-Cola · December Campaign</div>
     <h1>Daily Leads Tracker</h1>
   </div>
-  <div class="updated"><span class="live-dot" id="liveDot"></span><span id="connectionLabel">Connecting to tracker sheet</span><br><b id="lastUpdated">—</b></div>
+  <div class="updated"><span class="live-dot" id="liveDot"></span><span id="connectionLabel">Connecting to tracker sheet</span><br><b id="lastUpdated">—</b><br><button class="refresh-button" id="refreshButton" type="button">Refresh now</button></div>
 </header>
 
 <div class="goalstrip">
@@ -133,7 +135,7 @@
       </div>
       <div class="tfoot">
         <span id="rowCount"></span>
-        <span>Source: Google Sheet (published CSV) · refreshes on page load</span>
+        <span>Source: Google Sheet (published CSV) · refreshes every 60 seconds</span>
       </div>
     </section>
   </div>
@@ -159,10 +161,8 @@
   // Date | Valid | Total     e.g.  6/11/26 | 14991 | 16670
   // ============================================================
 
-  // Verified published CSV snapshot retrieved 2026-12-23. Used until live refresh succeeds.
-  var FALLBACK = [{"date":"2026-12-07","valid":15203,"total":15203},{"date":"2026-12-08","valid":2023,"total":17226},{"date":"2026-12-09","valid":3023,"total":20249},{"date":"2026-12-10","valid":4203,"total":24452},{"date":"2026-12-11","valid":2203,"total":26655},{"date":"2026-12-12","valid":5032,"total":31687},{"date":"2026-12-13","valid":1203,"total":32890},{"date":"2026-12-14","valid":1603,"total":34493},{"date":"2026-12-15","valid":1120,"total":35613},{"date":"2026-12-16","valid":1630,"total":37243},{"date":"2026-12-17","valid":1503,"total":38746},{"date":"2026-12-18","valid":640,"total":39386},{"date":"2026-12-19","valid":302,"total":39688},{"date":"2026-12-20","valid":249,"total":39937},{"date":"2026-12-21","valid":502,"total":40439}];
 
-  var chart = null;
+  var refreshing = false;
 
   // ---------- Helpers ----------
   function fmt(n){ return (n===null||n===undefined||isNaN(n)) ? '—' : Math.round(n).toLocaleString('en-US'); }
@@ -246,24 +246,6 @@
       out.push({date:d, valid:v===null?0:v, total:t, blank:rawV===''});
     }
 
-    // Pass 2 (fallback): no usable header — scan for any column holding dates
-    // and take the next non-percentage numbers as Valid / Total.
-    if(!out.length){
-      for(var col=0; col<3 && !out.length; col++){
-        for(var j=0;j<csvRows.length;j++){
-          var rr=csvRows[j]; if(!rr) continue;
-          var dd=parseDateStr(rr[col]); if(!dd || dd>today || dd<CONFIG.START || dd>CONFIG.DEADLINE) continue;
-          var nums=[];
-          for(var q=col+1;q<rr.length;q++){
-            var nv=num(rr[q]);
-            if(nv!==null && String(rr[q]).indexOf('%')===-1) nums.push(nv);
-            if(nums.length>=2) break;
-          }
-          if(nums.length) out.push({date:dd, valid:nums[0]||0, total:nums[1]!==undefined?nums[1]:null, blank:false});
-        }
-      }
-    }
-
     out.sort(function(a,b){ return a.date<b.date?-1:1; });
     var seen={};
     out = out.filter(function(r){ if(seen[r.date]) return false; seen[r.date]=1; return true; });
@@ -274,27 +256,16 @@
   }
 
   async function loadData(){
-    if(!CONFIG.SHEET_CSV_URL){
-      document.getElementById('liveDot').classList.add('stale');
-      return {rows:FALLBACK, live:false};
-    }
-    try{
-      // cache-buster so viewers always get the freshest published copy
-      var url = CONFIG.SHEET_CSV_URL + (CONFIG.SHEET_CSV_URL.indexOf('?')>-1?'&':'?') + 'cb=' + Date.now();
-      var controller = new AbortController();
-      var timer = setTimeout(function(){controller.abort();}, 8000);
-      var res;
-      try { res = await fetch(url, {cache:'no-store', signal:controller.signal}); } finally { clearTimeout(timer); }
+    var url = CONFIG.SHEET_CSV_URL + (CONFIG.SHEET_CSV_URL.indexOf('?')>-1?'&':'?') + 'cb=' + Date.now();
+    var controller = new AbortController();
+    var timer = setTimeout(function(){controller.abort();},12000);
+    try {
+      var res = await fetch(url,{cache:'no-store',signal:controller.signal});
       if(!res.ok) throw new Error('HTTP '+res.status);
-      var text = await res.text();
-      var csv = parseCSV(text);
-      if(!csv.some(function(r){ return r.some(function(v){return String(v).trim().toLowerCase()==='date';}) && r.some(function(v){return /^valid( leads)?$/i.test(String(v).trim());}); })) throw new Error('Expected Date and Valid CSV headers');
-      var rows = rowsFromCSV(csv);
-      return {rows:rows, live:true};
-    }catch(e){
-      document.getElementById('liveDot').classList.add('stale');
-      return {rows:FALLBACK, live:false};
-    }
+      var csv = parseCSV(await res.text());
+      if(!csv.some(function(r){return r.some(function(v){return String(v).trim().toLowerCase()==='date';}) && r.some(function(v){return /^valid( leads)?$/i.test(String(v).trim());});})) throw new Error('Published CSV must include Date and Valid columns');
+      return rowsFromCSV(csv);
+    } finally {clearTimeout(timer);}
   }
 
   // ---------- Render ----------
@@ -306,7 +277,7 @@
       ? CONFIG.DAILY_GOAL
       : Math.round(goal / windowDays);
     var totalValid = rows.reduce(function(t,r){ return t+(r.valid||0); },0);
-    var hasData = rows.length > 0;
+    var hasData = live;
     var pctGoal = goal>0 && hasData ? totalValid/goal*100 : null;
     var remaining = Math.max(goal-totalValid,0);
     var daysLeft = daysBetween(todayISO(), deadline);
@@ -315,15 +286,15 @@
     var last7 = rows.slice(-7);
     var avg7 = last7.length ? last7.reduce(function(t,r){return t+(r.valid||0);},0)/last7.length : null;
 
-    document.getElementById('connectionLabel').textContent = live ? 'Live from tracker sheet' : 'Saved snapshot · live refresh pending or unavailable';
+    document.getElementById('connectionLabel').textContent = live ? 'Live from tracker sheet' : 'Connecting to tracker sheet';
     document.getElementById('lastUpdated').textContent = live ?
-      new Date().toLocaleString('en-US',{timeZone:'America/Mexico_City',month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'})+' (CDMX)' : 'Snapshot: Dec 23, 2026 (CDMX)';
+      new Date().toLocaleString('en-US',{timeZone:'America/Mexico_City',month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'})+' (CDMX)' : 'No live data';
     document.getElementById('liveDot').classList.toggle('stale',!live);
 
     var p = Math.min(pctGoal||0,100);
     document.getElementById('goalFill').style.width=p+'%';
-    document.getElementById('goalPct').textContent=pct(pctGoal)+' of goal';
-    document.getElementById('legendLeft').textContent=(hasData ? fmt(totalValid)+' valid leads since '+displayDate(start) : 'No reported leads loaded');
+    document.getElementById('goalPct').textContent=live ? pct(pctGoal)+' of goal' : 'Awaiting live data';
+    document.getElementById('legendLeft').textContent=(hasData ? fmt(totalValid)+' valid leads since '+displayDate(start) : 'Live data not loaded');
     document.getElementById('legendRight').textContent='Goal: '+fmt(goal)+' · Deadline: '+displayDate(deadline);
 
     var kpis=[
@@ -370,23 +341,40 @@
       return '<tr class="'+cls+'"><td><span class="dot"></span>'+displayDate(r.date)+'</td>'
         +'<td class="num">'+fmt(dailyGoal)+'</td>'
         +'<td class="num">'+fmt(r.valid)+'</td>'
-        +'<td class="num">'+(r.total?fmt(r.total):'—')+'</td>'
+        +'<td class="num">'+(r.total!==null&&r.total!==undefined?fmt(r.total):'—')+'</td>'
         +'<td class="num comp">'+Math.round(comp)+'%</td></tr>';
     }).join('');
-    document.getElementById('rowCount').textContent = rows.length ? rows.length+' days tracked · '+displayDate(rows[0].date)+' – '+displayDate(rows[rows.length-1].date) : 'No reported days yet';
+    document.getElementById('rowCount').textContent = rows.length ? rows.length+' days tracked · '+displayDate(rows[0].date)+' – '+displayDate(rows[rows.length-1].date) : (live ? 'No reported days yet' : 'Awaiting live data');
     document.getElementById('tableHint').textContent='Green ≥100% · Yellow 50–99% · Red <50% of daily goal';
   }
 
-  // ---------- Init ----------
-  (async function init(){
-    render(FALLBACK,false);
-    var result = await loadData();
-    // Only count days inside the delivery window
-    var rows = result.rows.filter(function(r){ return r.date >= CONFIG.START && r.date <= CONFIG.DEADLINE; });
-    document.getElementById('loading').classList.add('hidden');
-    document.getElementById('dash').classList.remove('hidden');
-    if(result.live) render(rows, true); else render(FALLBACK, false);
-  })();
+  // ---------- Live refresh ----------
+  async function refresh(){
+    if(refreshing) return;
+    refreshing=true;
+    var button=document.getElementById('refreshButton');
+    button.disabled=true;
+    document.getElementById('connectionLabel').textContent='Refreshing live data…';
+    try {
+      var rows=await loadData();
+      render(rows,true);
+    } catch(err) {
+      // Never display embedded or previously fetched leads as current.
+      render([],false);
+      document.getElementById('connectionLabel').textContent='Live connection unavailable';
+      document.getElementById('lastUpdated').textContent=location.protocol==='file:'
+        ? 'Open using GitHub Pages or localhost (not file://)'
+        : 'Unable to read published CSV. Retrying in 60 seconds.';
+      console.error('Live tracker fetch failed',err);
+    } finally {
+      refreshing=false;
+      button.disabled=false;
+    }
+  }
+  render([],false);
+  document.getElementById('refreshButton').addEventListener('click',refresh);
+  refresh();
+  setInterval(refresh,60000);
 })();
 </script>
 </body>
